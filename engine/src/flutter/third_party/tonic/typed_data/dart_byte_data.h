@@ -17,6 +17,10 @@ class DartByteData {
   static const size_t kExternalSizeThreshold;
   static Dart_Handle Create(const void* data, size_t length);
 
+  // Transfers ownership of a malloc-allocated buffer to a mutable ByteData.
+  // Frees the buffer if the VM cannot create the ByteData.
+  static Dart_Handle CreateFromMalloc(void* data, size_t length);
+
   explicit DartByteData(Dart_Handle list);
   DartByteData(DartByteData&& other);
   DartByteData();

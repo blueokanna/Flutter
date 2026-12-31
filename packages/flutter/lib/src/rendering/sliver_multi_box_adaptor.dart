@@ -585,6 +585,9 @@ abstract class RenderSliverMultiBoxAdaptor extends RenderSliver
   void collectGarbage(int leadingGarbage, int trailingGarbage) {
     assert(_debugAssertChildListLocked());
     assert(childCount >= leadingGarbage + trailingGarbage);
+    if (leadingGarbage == 0 && trailingGarbage == 0 && _keepAliveBucket.isEmpty) {
+      return;
+    }
     invokeLayoutCallback<SliverConstraints>((SliverConstraints constraints) {
       while (leadingGarbage > 0) {
         _destroyOrCacheChild(firstChild!);
@@ -594,16 +597,16 @@ abstract class RenderSliverMultiBoxAdaptor extends RenderSliver
         _destroyOrCacheChild(lastChild!);
         trailingGarbage -= 1;
       }
-      // Ask the child manager to remove the children that are no longer being
-      // kept alive. (This should cause _keepAliveBucket to change, so we have
-      // to prepare our list ahead of time.)
-      _keepAliveBucket.values
-          .where((RenderBox child) {
-            final childParentData = child.parentData! as SliverMultiBoxAdaptorParentData;
-            return !childParentData.keepAlive;
-          })
-          .toList()
-          .forEach(_childManager.removeChild);
+      // Collect expired children before removing them, since removal mutates
+      // the bucket.
+      List<RenderBox>? expiredChildren;
+      for (final RenderBox child in _keepAliveBucket.values) {
+        final childParentData = child.parentData! as SliverMultiBoxAdaptorParentData;
+        if (!childParentData.keepAlive) {
+          (expiredChildren ??= <RenderBox>[]).add(child);
+        }
+      }
+      expiredChildren?.forEach(_childManager.removeChild);
       assert(
         _keepAliveBucket.values.where((RenderBox child) {
           final childParentData = child.parentData! as SliverMultiBoxAdaptorParentData;

@@ -167,6 +167,29 @@ void main() {
         findsOneWidget,
       );
     });
+
+    testWidgets('retains completed data while waiting for a replacement future', (
+      WidgetTester tester,
+    ) async {
+      await tester.pumpWidget(
+        FutureBuilder<String>(future: SynchronousFuture<String>('first'), builder: snapshotText),
+      );
+
+      final completer = Completer<String>();
+      await tester.pumpWidget(
+        FutureBuilder<String>(future: completer.future, builder: snapshotText),
+      );
+      expect(
+        find.text('AsyncSnapshot<String>(ConnectionState.waiting, first, null, null)'),
+        findsOneWidget,
+      );
+
+      await tester.pumpWidget(const SizedBox());
+      completer.completeError(StateError('late error'));
+      await tester.pump();
+      expect(tester.takeException(), isNull);
+    });
+
     testWidgets('tracks life-cycle of Future to success', (WidgetTester tester) async {
       final completer = Completer<String>();
       await tester.pumpWidget(

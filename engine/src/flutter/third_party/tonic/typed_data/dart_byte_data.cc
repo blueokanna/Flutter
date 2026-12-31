@@ -4,6 +4,7 @@
 
 #include "tonic/typed_data/dart_byte_data.h"
 
+#include <cstdlib>
 #include <cstring>
 
 #include "tonic/logging/dart_error.h"
@@ -13,7 +14,7 @@ namespace tonic {
 namespace {
 
 void FreeFinalizer(void* isolate_callback_data, void* peer) {
-  free(peer);
+  std::free(peer);
 }
 
 }  // anonymous namespace
@@ -28,12 +29,22 @@ Dart_Handle DartByteData::Create(const void* data, size_t length) {
     // The destructor should release the typed data.
     return handle;
   } else {
-    void* buf = ::malloc(length);
-    TONIC_DCHECK(buf);
+    void* buf = std::malloc(length);
+    if (buf == nullptr) {
+      return Dart_NewApiError("Could not allocate ByteData storage");
+    }
     ::memcpy(buf, data, length);
-    return Dart_NewExternalTypedDataWithFinalizer(
-        Dart_TypedData_kByteData, buf, length, buf, length, FreeFinalizer);
+    return CreateFromMalloc(buf, length);
   }
+}
+
+Dart_Handle DartByteData::CreateFromMalloc(void* data, size_t length) {
+  Dart_Handle handle = Dart_NewExternalTypedDataWithFinalizer(
+      Dart_TypedData_kByteData, data, length, data, length, FreeFinalizer);
+  if (Dart_IsError(handle)) {
+    std::free(data);
+  }
+  return handle;
 }
 
 DartByteData::DartByteData()
@@ -48,7 +59,7 @@ DartByteData::DartByteData(const void* data, size_t length)
     auto acquire_result = Dart_TypedDataAcquireData(dart_handle_, &type, &data_,
                                                     &length_in_bytes_);
 
-    if (!Dart_IsError(acquire_result)) {
+    if (!Dart_IsError(acquire_result) && length_in_bytes_ != 0) {
       ::memcpy(data_, data, length_in_bytes_);
     }
   }

@@ -4,13 +4,16 @@
 
 #define FML_USED_ON_EMBEDDER
 
+#include <array>
 #include <cstddef>
 #include <memory>
 
 #include "flutter/common/task_runners.h"
+#include "flutter/fml/make_copyable.h"
 #include "flutter/fml/synchronization/waitable_event.h"
 #include "flutter/lib/ui/painting/vertices.h"
 #include "flutter/lib/ui/window/platform_configuration.h"
+#include "flutter/lib/ui/window/platform_message.h"
 #include "flutter/runtime/dart_vm.h"
 #include "flutter/shell/common/shell_test.h"
 #include "flutter/shell/common/thread_host.h"
@@ -19,11 +22,53 @@
 #include "googletest/googletest/include/gtest/gtest.h"
 #include "third_party/dart/runtime/include/dart_api.h"
 #include "tonic/converter/dart_converter.h"
+#include "tonic/typed_data/dart_byte_data.h"
 
 namespace flutter {
 namespace testing {
 
 class PlatformConfigurationTest : public ShellTest {};
+
+TEST_F(PlatformConfigurationTest, LargePlatformMessageTransfersBufferToDart) {
+  std::array<uint8_t, 4096> bytes = {};
+  bytes.front() = 41;
+  bytes.back() = 43;
+  auto data = fml::MallocMapping::Copy(bytes.data(), bytes.size());
+  const uint8_t* original_buffer = data.GetMapping();
+  auto message_received = std::make_shared<fml::AutoResetWaitableEvent>();
+
+  auto validate_data = [message_received, original_buffer,
+                        size = bytes.size()](Dart_NativeArguments args) {
+    const tonic::DartByteData received(Dart_GetNativeArgument(args, 0));
+    EXPECT_EQ(received.data(), original_buffer);
+    EXPECT_EQ(received.length_in_bytes(), size);
+    if (received && received.length_in_bytes() == size) {
+      const auto* buffer = static_cast<const uint8_t*>(received.data());
+      EXPECT_EQ(buffer[0], 42);
+      EXPECT_EQ(buffer[size - 1], 43);
+    }
+    message_received->Signal();
+  };
+  AddNativeCallback("ValidateLargePlatformMessage",
+                    CREATE_NATIVE_ENTRY(validate_data));
+
+  auto settings = CreateSettingsForFixture();
+  auto shell = CreateShell(settings);
+  ASSERT_TRUE(shell->IsSetup());
+  auto configuration = RunConfiguration::InferFromSettings(settings);
+  configuration.SetEntrypoint("listenForLargePlatformMessage");
+  RunEngine(shell.get(), std::move(configuration));
+
+  shell->GetTaskRunners().GetPlatformTaskRunner()->PostTask(fml::MakeCopyable(
+      [this, shell = shell.get(), data = std::move(data)]() mutable {
+        auto message = std::make_unique<PlatformMessage>(
+            "test/large_message", std::move(data), nullptr);
+        SendPlatformMessage(shell, std::move(message));
+      }));
+  EXPECT_FALSE(
+      message_received->WaitWithTimeout(fml::TimeDelta::FromSeconds(5)));
+  DestroyShell(std::move(shell));
+}
 
 TEST_F(PlatformConfigurationTest, Initialization) {
   auto message_latch = std::make_shared<fml::AutoResetWaitableEvent>();

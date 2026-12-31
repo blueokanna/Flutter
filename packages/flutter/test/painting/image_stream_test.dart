@@ -174,6 +174,50 @@ void main() {
     imageStream.removeListener(streamListener);
     expect(mockCodec.disposed, true);
     await tester.idle();
+    expect(frame.image.debugDisposed, isTrue);
+  });
+
+  testWidgets('A codec delivered after disposal is released without decoding', (
+    WidgetTester tester,
+  ) async {
+    final codec = Completer<Codec>();
+    final imageStream = MultiFrameImageStreamCompleter(codec: codec.future, scale: 1.0);
+    final listener = ImageStreamListener((ImageInfo info, bool _) => info.dispose());
+    imageStream.addListener(listener);
+    imageStream.removeListener(listener);
+
+    final mockCodec = MockCodec()..frameCount = 1;
+    codec.complete(mockCodec);
+    await tester.idle();
+
+    expect(mockCodec.disposed, isTrue);
+    expect(mockCodec.numFramesAsked, 0);
+  });
+
+  testWidgets('Removing the last listener releases a decoded frame before vsync', (
+    WidgetTester tester,
+  ) async {
+    final mockCodec = MockCodec()
+      ..frameCount = 2
+      ..repetitionCount = -1;
+    final imageStream = MultiFrameImageStreamCompleter(
+      codec: SynchronousFuture<Codec>(mockCodec),
+      scale: 1.0,
+    );
+    final ImageStreamCompleterHandle handle = imageStream.keepAlive();
+    addTearDown(handle.dispose);
+    final listener = ImageStreamListener((ImageInfo info, bool _) => info.dispose());
+    imageStream.addListener(listener);
+    final FrameInfo frame = FakeFrameInfo(const Duration(milliseconds: 200), image20x10);
+    mockCodec.completeNextFrame(frame);
+    await tester.idle();
+    expect(SchedulerBinding.instance.transientCallbackCount, 1);
+
+    imageStream.removeListener(listener);
+
+    expect(frame.image.debugDisposed, isTrue);
+    expect(SchedulerBinding.instance.transientCallbackCount, 0);
+    expect(mockCodec.disposed, isFalse);
   });
 
   testWidgets('Chunk events of base ImageStreamCompleter are delivered', (
@@ -963,7 +1007,8 @@ void main() {
 
     mockCodec.completeNextFrame(frame1);
     await tester.idle();
-    expect(SchedulerBinding.instance.transientCallbackCount, 1);
+    expect(frame1.image.debugDisposed, isTrue);
+    SchedulerBinding.instance.debugAssertNoTransientCallbacks('Only passive listeners');
     await tester.pump();
 
     expect(onImageCount, 1);

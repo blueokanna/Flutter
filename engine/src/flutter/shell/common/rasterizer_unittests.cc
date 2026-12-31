@@ -11,6 +11,7 @@
 #include <optional>
 
 #include "flutter/flow/frame_timings.h"
+#include "flutter/flow/raster_cache.h"
 #include "flutter/fml/synchronization/count_down_latch.h"
 #include "flutter/fml/time/time_point.h"
 #include "flutter/shell/common/thread_host.h"
@@ -162,6 +163,34 @@ TEST(RasterizerTest, isAiksContextInitialized) {
 
   EXPECT_FALSE(snapshot_delegate->IsAiksContextInitialized());
 }
+
+#if !SLIMPELLER
+TEST(RasterizerTest, NotifyLowMemoryWarningClearsRasterCache) {
+  NiceMock<MockDelegate> delegate;
+  Settings settings;
+  ON_CALL(delegate, GetSettings()).WillByDefault(ReturnRef(settings));
+  Rasterizer rasterizer(delegate);
+  RasterCache& cache = rasterizer.compositor_context()->raster_cache();
+  const SkMatrix matrix = SkMatrix::I();
+  const SkRect bounds = SkRect::MakeWH(16, 16);
+  const RasterCache::Context context{
+      .gr_context = nullptr,
+      .dst_color_space = nullptr,
+      .matrix = matrix,
+      .logical_rect = bounds,
+      .flow_type = "test",
+  };
+  ASSERT_TRUE(
+      cache.UpdateCacheEntry(RasterCacheKeyID(1, RasterCacheKeyType::kLayer),
+                             context, [](DlCanvas*) {}));
+  EXPECT_GT(cache.EstimateLayerCacheByteSize(), 0u);
+
+  rasterizer.NotifyLowMemoryWarning();
+
+  EXPECT_EQ(cache.GetCachedEntriesCount(), 0u);
+  EXPECT_EQ(cache.EstimateLayerCacheByteSize(), 0u);
+}
+#endif  // !SLIMPELLER
 
 #if IMPELLER_SUPPORTS_RENDERING
 TEST(RasterizerTest, NotifyLowMemoryWarningClearsImpellerCache) {

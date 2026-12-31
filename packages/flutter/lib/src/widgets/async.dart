@@ -593,10 +593,7 @@ class FutureBuilder<T> extends StatefulWidget {
 
 /// State for [FutureBuilder].
 class _FutureBuilderState<T> extends State<FutureBuilder<T>> {
-  /// An object that identifies the currently active callbacks. Used to avoid
-  /// calling setState from stale callbacks, e.g. after disposal of this state,
-  /// or after widget reconfiguration to a new Future.
-  Object? _activeCallbackIdentity;
+  _FutureBuilderSubscription<T>? _subscription;
   late AsyncSnapshot<T> _snapshot;
 
   @override
@@ -614,7 +611,7 @@ class _FutureBuilderState<T> extends State<FutureBuilder<T>> {
     if (oldWidget.future == widget.future) {
       return;
     }
-    if (_activeCallbackIdentity != null) {
+    if (_subscription != null) {
       _unsubscribe();
       _snapshot = _snapshot.inState(ConnectionState.none);
     }
@@ -631,34 +628,13 @@ class _FutureBuilderState<T> extends State<FutureBuilder<T>> {
   }
 
   void _subscribe() {
-    if (widget.future == null) {
-      // There is no future to subscribe to, do nothing.
+    final Future<T>? future = widget.future;
+    if (future == null) {
       return;
     }
-    final callbackIdentity = Object();
-    _activeCallbackIdentity = callbackIdentity;
-    widget.future!.then<void>(
-      (T data) {
-        if (_activeCallbackIdentity == callbackIdentity) {
-          setState(() {
-            _snapshot = AsyncSnapshot<T>.withData(ConnectionState.done, data);
-          });
-        }
-      },
-      onError: (Object error, StackTrace stackTrace) {
-        if (_activeCallbackIdentity == callbackIdentity) {
-          setState(() {
-            _snapshot = AsyncSnapshot<T>.withError(ConnectionState.done, error, stackTrace);
-          });
-        }
-        assert(() {
-          if (FutureBuilder.debugRethrowError) {
-            Future<Object>.error(error, stackTrace);
-          }
-          return true;
-        }());
-      },
-    );
+    final subscription = _FutureBuilderSubscription<T>(this);
+    _subscription = subscription;
+    future.then<void>(subscription.onData, onError: subscription.onError);
     // An implementation like `SynchronousFuture` may have already called the
     // .then closure. Do not overwrite it in that case.
     if (_snapshot.connectionState != ConnectionState.done) {
@@ -666,7 +642,44 @@ class _FutureBuilderState<T> extends State<FutureBuilder<T>> {
     }
   }
 
+  void _updateSnapshot(AsyncSnapshot<T> snapshot) {
+    setState(() {
+      _snapshot = snapshot;
+    });
+  }
+
   void _unsubscribe() {
-    _activeCallbackIdentity = null;
+    _subscription?.detach();
+    _subscription = null;
+  }
+}
+
+// A pending Future owns its callbacks until it completes. Keep the reference
+// to the state here so it can be released when the builder stops listening.
+class _FutureBuilderSubscription<T> {
+  _FutureBuilderSubscription(this._state);
+
+  _FutureBuilderState<T>? _state;
+
+  void onData(T data) {
+    final _FutureBuilderState<T>? state = _state;
+    detach();
+    state?._updateSnapshot(AsyncSnapshot<T>.withData(ConnectionState.done, data));
+  }
+
+  void onError(Object error, StackTrace stackTrace) {
+    final _FutureBuilderState<T>? state = _state;
+    detach();
+    state?._updateSnapshot(AsyncSnapshot<T>.withError(ConnectionState.done, error, stackTrace));
+    assert(() {
+      if (FutureBuilder.debugRethrowError) {
+        Future<Object>.error(error, stackTrace);
+      }
+      return true;
+    }());
+  }
+
+  void detach() {
+    _state = null;
   }
 }

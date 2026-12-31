@@ -148,7 +148,19 @@ class LoadErrorCompleterImageProvider extends ImageProvider<LoadErrorCompleterIm
 }
 
 class TestImageStreamCompleter extends ImageStreamCompleter {
+  bool disposed = false;
+
   void testSetImage(ui.Image image) {
     setImage(ImageInfo(image: image));
+  }
+
+  void testReportError(Object error) {
+    reportError(exception: error);
+  }
+
+  @override
+  void onDisposed() {
+    super.onDisposed();
+    disposed = true;
   }
 }

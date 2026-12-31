@@ -27,6 +27,20 @@ Dart_Handle ToByteData(const fml::Mapping& buffer) {
   return tonic::DartByteData::Create(buffer.GetMapping(), buffer.GetSize());
 }
 
+Dart_Handle ToByteData(PlatformMessage& message) {
+  if (!message.hasData()) {
+    return Dart_Null();
+  }
+  const size_t size = message.data().GetSize();
+  if (size < tonic::DartByteData::kExternalSizeThreshold) {
+    return ToByteData(message.data());
+  }
+
+  // Dart's external ByteData can own the message's existing allocation.
+  fml::MallocMapping data = message.releaseData();
+  return tonic::DartByteData::CreateFromMalloc(data.Release(), size);
+}
+
 }  // namespace
 
 PlatformConfigurationClient::~PlatformConfigurationClient() {}
@@ -361,8 +375,7 @@ void PlatformConfiguration::DispatchPlatformMessage(
     return;
   }
   tonic::DartState::Scope scope(dart_state);
-  Dart_Handle data_handle =
-      (message->hasData()) ? ToByteData(message->data()) : Dart_Null();
+  Dart_Handle data_handle = ToByteData(*message);
   if (Dart_IsError(data_handle)) {
     FML_DLOG(WARNING)
         << "Dropping platform message because of a Dart error on channel: "

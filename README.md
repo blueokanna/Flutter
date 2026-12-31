@@ -7,6 +7,8 @@
   </h1>
 </a>
 
+[简体中文](./README.zh-CN.md)
+
 [![Flutter CI Status](https://flutter-dashboard.appspot.com/api/public/build-status-badge?repo=flutter)](https://flutter-dashboard.appspot.com/#/build?repo=flutter)
 [![Discord badge][]][Discord instructions]
 [![Twitter handle][]][Twitter badge]
@@ -31,6 +33,32 @@ For release and other announcements, join the
 [flutter-announce](https://groups.google.com/g/flutter-announce)
 mailing list. Our documentation also tracks [breaking
 changes](https://docs.flutter.dev/release/breaking-changes) across releases.
+
+## Memory and embedding
+
+Use lazy builders for scrollable collections and set image decode dimensions in
+physical pixels where the decoder supports resizing. Set `ImageCache.maximumSize`
+and `ImageCache.maximumSizeBytes` according to the decoded working set.
+`currentSizeBytes` estimates the size of retained cache entries. Use the pending
+and live counts to inspect loads in progress and streams with listeners.
+[Image cache API](https://api.flutter.dev/flutter/painting/ImageCache-class.html)
+
+When an Android or iOS host needs multiple engines, `FlutterEngineGroup` lets
+them share eligible engine resources. Each engine runs its own Dart isolate.
+Manage engine lifetimes in the host and release textures and platform views as
+their owners are removed.
+[Multiple Flutter instances](https://docs.flutter.dev/add-to-app/multiple-flutters)
+
+For large incoming platform messages, the native engine can transfer the buffer
+it already owns to Dart as writable external `ByteData`. The VM accounts for the
+external allocation and releases it when the data is collected. Serialization
+and the host embedder can still require allocations or copies.
+[Platform channels](https://docs.flutter.dev/platform-integration/platform-channels)
+
+Profile on the target device with a repeatable workload. Record Dart heap and
+external memory, process memory, and GPU allocations at the points where pages
+open, images decode, routes are removed, and the host receives memory pressure.
+[DevTools Memory view](https://docs.flutter.dev/tools/devtools/memory)
 
 ## Terms of service
 

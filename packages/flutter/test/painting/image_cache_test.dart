@@ -4,6 +4,7 @@
 
 import 'dart:ui' as ui;
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/painting.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -306,6 +307,86 @@ void main() {
         );
     // yield an event turn so that async work can complete.
     await null;
+  });
+
+  for (final cacheEnabled in <bool>[true, false]) {
+    test('releases a failed first frame with cache enabled: $cacheEnabled', () async {
+      if (!cacheEnabled) {
+        imageCache.maximumSize = 0;
+      }
+      final completer = TestImageStreamCompleter();
+      final error = StateError('decode failed');
+      final reportedErrors = <FlutterErrorDetails>[];
+      final FlutterExceptionHandler? originalHandler = FlutterError.onError;
+      FlutterError.onError = reportedErrors.add;
+      addTearDown(() => FlutterError.onError = originalHandler);
+
+      expect(imageCache.putIfAbsent('image', () => completer), same(completer));
+      completer.testReportError(error);
+      await Future<void>.delayed(Duration.zero);
+
+      expect(reportedErrors.single.exception, same(error));
+      expect(imageCache.statusForKey('image').untracked, isTrue);
+      expect(completer.hasListeners, isFalse);
+      expect(completer.disposed, isTrue);
+    });
+  }
+
+  test('shares a failed stream while a consumer is listening', () async {
+    final completer = TestImageStreamCompleter();
+    imageCache.putIfAbsent('image', () => completer);
+    final listener = ImageStreamListener(
+      (ImageInfo info, bool synchronousCall) => info.dispose(),
+      onError: (Object error, StackTrace? stackTrace) {},
+    );
+    completer.addListener(listener);
+    completer.testReportError(StateError('decode failed'));
+    await Future<void>.delayed(Duration.zero);
+
+    expect(imageCache.statusForKey('image').pending, isFalse);
+    expect(imageCache.statusForKey('image').live, isTrue);
+    expect(imageCache.putIfAbsent('image', () => throw StateError('unexpected retry')), completer);
+
+    completer.removeListener(listener);
+    expect(imageCache.statusForKey('image').untracked, isTrue);
+  });
+
+  test('error cleanup leaves a replacement inserted by an error listener', () async {
+    final failed = TestImageStreamCompleter();
+    final replacement = TestImageStreamCompleter();
+    imageCache.putIfAbsent('image', () => failed);
+    final listener = ImageStreamListener(
+      (ImageInfo info, bool synchronousCall) => info.dispose(),
+      onError: (Object error, StackTrace? stackTrace) {
+        expect(imageCache.evict('image'), isTrue);
+        expect(imageCache.putIfAbsent('image', () => replacement), same(replacement));
+      },
+    );
+    failed.addListener(listener);
+    failed.testReportError(StateError('decode failed'));
+    failed.removeListener(listener);
+    await Future<void>.delayed(Duration.zero);
+
+    expect(imageCache.statusForKey('image').pending, isTrue);
+    expect(
+      imageCache.putIfAbsent('image', () => throw StateError('unexpected retry')),
+      replacement,
+    );
+    expect(failed.disposed, isTrue);
+  });
+
+  test('memory pressure releases idle cached images without a frame', () async {
+    final completer = TestImageStreamCompleter();
+    imageCache.putIfAbsent('image', () => completer);
+    completer.testSetImage(await createTestImage());
+    expect(imageCache.currentSize, 1);
+    expect(SchedulerBinding.instance.schedulerPhase, SchedulerPhase.idle);
+
+    PaintingBinding.instance.handleMemoryPressure();
+    await Future<void>.delayed(Duration.zero);
+
+    expect(imageCache.currentSizeBytes, 0);
+    expect(completer.disposed, isTrue);
   });
 
   test('containsKey - pending', () async {

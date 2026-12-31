@@ -9,6 +9,7 @@
 /// @docImport 'image_provider.dart';
 library;
 
+import 'dart:async';
 import 'dart:developer';
 
 import 'package:flutter/foundation.dart';
@@ -175,8 +176,8 @@ class ImageCache {
   /// This is useful if, for instance, the root asset bundle has been updated
   /// and therefore new images must be obtained.
   ///
-  /// Images which have not finished loading yet will not be removed from the
-  /// cache, and when they complete they will be inserted as normal.
+  /// Pending loads may continue for existing listeners. Their completion will
+  /// not add them back to the keepAlive cache.
   ///
   /// This method does not clear live references to images, since clearing those
   /// would not reduce memory pressure. Such images still have listeners in the
@@ -283,13 +284,16 @@ class ImageCache {
   ///
   /// Resizes the cache as appropriate to maintain the constraints of
   /// [maximumSize] and [maximumSizeBytes].
-  void _touch(Object key, _CachedImage image, TimelineTask? timelineTask) {
-    if (image.sizeBytes != null && image.sizeBytes! <= maximumSizeBytes && maximumSize > 0) {
-      _currentSizeBytes += image.sizeBytes!;
-      _cache[key] = image;
+  void _touch(
+    Object key,
+    ImageStreamCompleter completer,
+    int? sizeBytes,
+    TimelineTask? timelineTask,
+  ) {
+    if (sizeBytes != null && sizeBytes <= maximumSizeBytes && maximumSize > 0) {
+      _currentSizeBytes += sizeBytes;
+      _cache[key] = _CachedImage(completer, sizeBytes: sizeBytes);
       _checkCacheSize(timelineTask);
-    } else {
-      image.dispose();
     }
   }
 
@@ -316,6 +320,10 @@ class ImageCache {
   /// no completers are cached and `null` is returned instead of a new
   /// completer.
   ///
+  /// If loading fails before the first frame, the cache releases its pending
+  /// entry after the stream reports the error. The stream can still be shared
+  /// until its last listener is removed.
+  ///
   /// Images that are larger than [maximumSizeBytes] are not cached, and do not
   /// cause other images in the cache to be evicted.
   ImageStreamCompleter? putIfAbsent(
@@ -328,13 +336,13 @@ class ImageCache {
       debugTimelineTask = TimelineTask()
         ..start('ImageCache.putIfAbsent', arguments: <String, dynamic>{'key': key.toString()});
     }
-    ImageStreamCompleter? result = _pendingImages[key]?.completer;
+    final ImageStreamCompleter? pending = _pendingImages[key]?.completer;
     // Nothing needs to be done because the image hasn't loaded yet.
-    if (result != null) {
+    if (pending != null) {
       if (!kReleaseMode) {
         debugTimelineTask!.finish(arguments: <String, dynamic>{'result': 'pending'});
       }
-      return result;
+      return pending;
     }
     // Remove the provider from the list so that we can move it to the
     // recently used position below.
@@ -354,20 +362,17 @@ class ImageCache {
 
     final _LiveImage? liveImage = _liveImages[key];
     if (liveImage != null) {
-      _touch(
-        key,
-        _CachedImage(liveImage.completer, sizeBytes: liveImage.sizeBytes),
-        debugTimelineTask,
-      );
+      _touch(key, liveImage.completer, liveImage.sizeBytes, debugTimelineTask);
       if (!kReleaseMode) {
         debugTimelineTask!.finish(arguments: <String, dynamic>{'result': 'keepAlive'});
       }
       return liveImage.completer;
     }
 
+    final ImageStreamCompleter completer;
     try {
-      result = loader();
-      _trackLiveImage(key, result, null);
+      completer = loader();
+      _trackLiveImage(key, completer, null);
     } catch (error, stackTrace) {
       if (!kReleaseMode) {
         debugTimelineTask!.finish(
@@ -389,38 +394,30 @@ class ImageCache {
     if (!kReleaseMode) {
       debugTimelineTask!.start('listener');
     }
-    // A multi-frame provider may call the listener more than once. We need do make
-    // sure that some cleanup works won't run multiple times, such as finishing the
-    // tracing task or removing the listeners
-    var listenedOnce = false;
-
     // We shouldn't use the _pendingImages map if the cache is disabled, but we
     // will have to listen to the image at least once so we don't leak it in
     // the live image tracking.
     final bool trackPendingImage = maximumSize > 0 && maximumSizeBytes > 0;
-    late _PendingImage pendingImage;
-    void listener(ImageInfo? info, bool syncCall) {
-      int? sizeBytes;
-      if (info != null) {
-        sizeBytes = info.sizeBytes;
-        info.dispose();
+    late final _PendingImage pendingImage;
+    void listener(ImageInfo info, bool syncCall) {
+      final int sizeBytes = info.sizeBytes;
+      info.dispose();
+      // The completer can dispatch from a snapshot taken before eviction.
+      if (!pendingImage.isListening) {
+        return;
       }
-      final image = _CachedImage(result!, sizeBytes: sizeBytes);
 
-      _trackLiveImage(key, result, sizeBytes);
-
-      // Only touch if the cache was enabled when resolve was initially called.
+      final _LiveImage? live = _liveImages[key];
+      if (live != null && identical(live.completer, completer)) {
+        live.sizeBytes ??= sizeBytes;
+      }
       if (trackPendingImage) {
-        _touch(key, image, debugTimelineTask);
-      } else {
-        image.dispose();
+        _pendingImages.remove(key);
+        _touch(key, completer, sizeBytes, debugTimelineTask);
       }
 
-      _pendingImages.remove(key);
-      if (!listenedOnce) {
-        pendingImage.removeListener();
-      }
-      if (!kReleaseMode && !listenedOnce) {
+      pendingImage.removeListener();
+      if (!kReleaseMode) {
         debugTimelineTask!
           ..finish(arguments: <String, dynamic>{'syncCall': syncCall, 'sizeInBytes': sizeBytes})
           ..finish(
@@ -430,18 +427,40 @@ class ImageCache {
             },
           );
       }
-      listenedOnce = true;
+    }
+
+    void errorListener(Object error, StackTrace? stackTrace) {
+      // Let existing listeners handle the error or evict the entry. A
+      // replacement inserted by one of those listeners must survive cleanup.
+      scheduleMicrotask(() {
+        if (!pendingImage.isListening) {
+          return;
+        }
+        if (identical(_pendingImages[key], pendingImage)) {
+          _pendingImages.remove(key);
+        }
+        pendingImage.removeListener();
+        if (!kReleaseMode) {
+          debugTimelineTask!
+            ..finish(arguments: <String, dynamic>{'result': 'error'})
+            ..finish();
+        }
+      });
+      // Preserve the completer's normal error reporting.
+      // ignore: only_throw_errors
+      throw error;
     }
 
     final streamListener = ImageStreamListener(listener);
-    pendingImage = _PendingImage(result, streamListener);
+    pendingImage = _PendingImage(completer, streamListener, errorListener);
     if (trackPendingImage) {
       _pendingImages[key] = pendingImage;
     }
     // Listener is removed in [_PendingImage.removeListener].
-    result.addListener(streamListener);
+    completer.addEphemeralErrorListener(errorListener);
+    completer.addListener(streamListener);
 
-    return result;
+    return completer;
   }
 
   /// The [ImageCacheStatus] information for the given `key`.
@@ -591,25 +610,30 @@ class ImageCacheStatus {
 /// Exists primarily so that a [_LiveImage] cannot be added to the
 /// [ImageCache._cache].
 abstract class _CachedImageBase {
-  _CachedImageBase(this.completer, {this.sizeBytes}) : handle = completer.keepAlive() {
+  _CachedImageBase(this.completer, {this.sizeBytes}) : _handle = completer.keepAlive() {
     assert(debugMaybeDispatchCreated('painting', '_CachedImageBase', this));
   }
 
   final ImageStreamCompleter completer;
   int? sizeBytes;
-  ImageStreamCompleterHandle? handle;
+  ImageStreamCompleterHandle? _handle;
 
   @mustCallSuper
   void dispose() {
-    assert(handle != null);
+    final ImageStreamCompleterHandle handle = _handle!;
+    _handle = null;
     assert(debugMaybeDispatchDisposed(this));
-    // Give any interested parties a chance to listen to the stream before we
-    // potentially dispose it.
-    SchedulerBinding.instance.addPostFrameCallback((Duration timeStamp) {
-      assert(handle != null);
-      handle?.dispose();
-      handle = null;
-    }, debugLabel: 'CachedImage.disposeHandle');
+    // Preserve the end-of-frame handoff for listeners removed during a frame.
+    // Idle eviction can release the handle even if the app produces no frame.
+    final SchedulerBinding scheduler = SchedulerBinding.instance;
+    if (scheduler.schedulerPhase == SchedulerPhase.idle) {
+      scheduleMicrotask(handle.dispose);
+    } else {
+      scheduler.addPostFrameCallback(
+        (Duration timeStamp) => handle.dispose(),
+        debugLabel: 'CachedImage.disposeHandle',
+      );
+    }
   }
 }
 
@@ -620,8 +644,10 @@ class _CachedImage extends _CachedImageBase {
 class _LiveImage extends _CachedImageBase {
   _LiveImage(ImageStreamCompleter completer, VoidCallback handleRemove) : super(completer) {
     _handleRemove = () {
-      handleRemove();
-      dispose();
+      if (_handle != null) {
+        handleRemove();
+        dispose();
+      }
     };
     completer.addOnLastListenerRemovedCallback(_handleRemove);
   }
@@ -639,12 +665,20 @@ class _LiveImage extends _CachedImageBase {
 }
 
 class _PendingImage {
-  _PendingImage(this.completer, this.listener);
+  _PendingImage(this.completer, this._listener, this._errorListener);
 
   final ImageStreamCompleter completer;
-  final ImageStreamListener listener;
+  ImageStreamListener? _listener;
+  final ImageErrorListener _errorListener;
+
+  bool get isListening => _listener != null;
 
   void removeListener() {
-    completer.removeListener(listener);
+    final ImageStreamListener? listener = _listener;
+    if (listener != null) {
+      _listener = null;
+      completer.removeEphemeralErrorListener(_errorListener);
+      completer.removeListener(listener);
+    }
   }
 }

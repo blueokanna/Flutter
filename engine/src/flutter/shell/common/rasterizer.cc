@@ -184,6 +184,10 @@ void Rasterizer::DisableThreadMergerIfNeeded() {
 }
 
 void Rasterizer::NotifyLowMemoryWarning() const {
+#if !SLIMPELLER
+  // Drop rasterized layer references before asking Skia to purge resources.
+  compositor_context_->raster_cache().Clear();
+#endif  // !SLIMPELLER
   ClearRenderTargetCache();
 }
 

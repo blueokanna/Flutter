@@ -444,7 +444,7 @@ void main() {
     expect(
       image.toString(),
       equalsIgnoringHashCodes(
-        '_ImageState#00000(stream: ImageStream#00000(OneFrameImageStreamCompleter#00000, unresolved, 2 listeners, 0 ephemeralErrorListeners), pixels: null, loadingProgress: null, frameNumber: null, wasSynchronouslyLoaded: false)',
+        '_ImageState#00000(stream: ImageStream#00000(OneFrameImageStreamCompleter#00000, unresolved, 2 listeners, 1 ephemeralErrorListener), pixels: null, loadingProgress: null, frameNumber: null, wasSynchronouslyLoaded: false)',
       ),
     );
     imageProvider.complete(image100x100);

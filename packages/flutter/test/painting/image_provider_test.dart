@@ -154,9 +154,11 @@ void main() {
 
   test('File image throws error when given a real but non-image file', () async {
     final error = Completer<Exception>();
+    final FlutterExceptionHandler? originalHandler = FlutterError.onError;
     FlutterError.onError = (FlutterErrorDetails details) {
       error.complete(details.exception as Exception);
     };
+    addTearDown(() => FlutterError.onError = originalHandler);
     final provider = FileImage(File('pubspec.yaml'));
 
     expect(imageCache.statusForKey(provider).untracked, true);
@@ -176,9 +178,8 @@ void main() {
       ),
     );
 
-    // Invalid images are marked as pending so that we do not attempt to reload them.
-    expect(imageCache.statusForKey(provider).untracked, false);
-    expect(imageCache.pendingImageCount, 1);
+    expect(imageCache.statusForKey(provider).untracked, true);
+    expect(imageCache.pendingImageCount, 0);
   }, skip: kIsWeb); // [intended] The web cannot load files.
 
   test('ImageProvider toStrings', () async {

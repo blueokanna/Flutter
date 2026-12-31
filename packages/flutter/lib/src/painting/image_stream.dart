@@ -540,6 +540,9 @@ abstract class ImageStreamCompleter with Diagnosticable {
   /// already available, or if an error has been already reported, this object
   /// will notify the listener synchronously.
   ///
+  /// A stream disposed after a first-frame failure can replay the stored error
+  /// as a one-shot notification.
+  ///
   /// If the [ImageStreamCompleter] completes multiple images over its lifetime,
   /// this listener's [ImageStreamListener.onImage] will fire multiple times.
   ///
@@ -550,6 +553,12 @@ abstract class ImageStreamCompleter with Diagnosticable {
   ///  * [addEphemeralErrorListener], which adds an error listener that is
   ///    automatically removed after first image load or error.
   void addListener(ImageStreamListener listener) {
+    if (_disposed && _currentError != null) {
+      // A stream resolved before a first-frame failure can still deliver the
+      // error after its decoder and cache handles have been released.
+      _notifyErrorListener(listener.onError);
+      return;
+    }
     _checkDisposed();
     // Track that a listener opted out of error reporting.
     if (!listener.reportErrors) {
@@ -567,22 +576,7 @@ abstract class ImageStreamCompleter with Diagnosticable {
         );
       }
     }
-    if (_currentError != null && listener.onError != null) {
-      try {
-        listener.onError!(_currentError!.exception, _currentError!.stack);
-      } catch (newException, newStack) {
-        if (newException != _currentError!.exception) {
-          FlutterError.reportError(
-            FlutterErrorDetails(
-              exception: newException,
-              library: 'image resource service',
-              context: ErrorDescription('by a synchronously-called image error listener'),
-              stack: newStack,
-            ),
-          );
-        }
-      }
-    }
+    _notifyErrorListener(listener.onError);
   }
 
   /// Adds an error listener callback that is called when the first error is reported.
@@ -613,27 +607,41 @@ abstract class ImageStreamCompleter with Diagnosticable {
   ///  * [addListener], which adds a full-featured listener and needs manual
   ///    removal.
   void addEphemeralErrorListener(ImageErrorListener listener) {
-    _checkDisposed();
     if (_currentError != null) {
-      // immediately fire the listener, and no need to add to _ephemeralErrorListeners
-      try {
-        listener(_currentError!.exception, _currentError!.stack);
-      } catch (newException, newStack) {
-        if (newException != _currentError!.exception) {
-          FlutterError.reportError(
-            FlutterErrorDetails(
-              exception: newException,
-              library: 'image resource service',
-              context: ErrorDescription('by a synchronously-called image error listener'),
-              stack: newStack,
-            ),
-          );
-        }
-      }
-    } else if (_currentImage == null) {
+      _notifyErrorListener(listener);
+      return;
+    }
+    _checkDisposed();
+    if (_currentImage == null) {
       // add to _ephemeralErrorListeners to wait for the error,
       // only if no image has been loaded
       _ephemeralErrorListeners.add(listener);
+    }
+  }
+
+  /// Removes an error listener previously added with [addEphemeralErrorListener].
+  void removeEphemeralErrorListener(ImageErrorListener listener) {
+    _ephemeralErrorListeners.remove(listener);
+  }
+
+  void _notifyErrorListener(ImageErrorListener? listener) {
+    final FlutterErrorDetails? error = _currentError;
+    if (listener == null || error == null) {
+      return;
+    }
+    try {
+      listener(error.exception, error.stack);
+    } catch (newException, newStack) {
+      if (newException != error.exception) {
+        FlutterError.reportError(
+          FlutterErrorDetails(
+            exception: newException,
+            library: 'image resource service',
+            context: ErrorDescription('by a synchronously-called image error listener'),
+            stack: newStack,
+          ),
+        );
+      }
     }
   }
 
@@ -658,8 +666,12 @@ abstract class ImageStreamCompleter with Diagnosticable {
   /// instance of the listener.
   ///
   /// Once all listeners have been removed and all [keepAlive] handles have been
-  /// disposed, this image stream is no longer usable.
+  /// disposed, the stream releases its resources. If it failed before producing
+  /// an image, new listeners can still receive the recorded error.
   void removeListener(ImageStreamListener listener) {
+    if (_disposed && _currentError != null) {
+      return;
+    }
     _checkDisposed();
     for (var i = 0; i < _listeners.length; i += 1) {
       if (_listeners[i] == listener) {
@@ -704,8 +716,11 @@ abstract class ImageStreamCompleter with Diagnosticable {
     }
 
     _ephemeralErrorListeners.clear();
-    _currentImage?.dispose();
-    _currentImage = null;
+    if (_currentImage != null) {
+      _currentImage!.dispose();
+      _currentImage = null;
+      _currentError = null;
+    }
     _disposed = true;
     onDisposed();
   }
@@ -810,7 +825,7 @@ abstract class ImageStreamCompleter with Diagnosticable {
     InformationCollector? informationCollector,
     bool silent = false,
   }) {
-    _currentError = FlutterErrorDetails(
+    final details = FlutterErrorDetails(
       exception: exception,
       stack: stack,
       library: 'image resource service',
@@ -818,6 +833,9 @@ abstract class ImageStreamCompleter with Diagnosticable {
       informationCollector: informationCollector,
       silent: silent,
     );
+    if (!_disposed) {
+      _currentError = details;
+    }
 
     // Make a copy to allow for concurrent modification.
     final localErrorListeners = <ImageErrorListener>[
@@ -854,7 +872,7 @@ abstract class ImageStreamCompleter with Diagnosticable {
       if (_hadErrorListener) {
         return;
       }
-      FlutterError.reportError(_currentError!);
+      FlutterError.reportError(details);
     }
   }
 
@@ -930,7 +948,13 @@ class OneFrameImageStreamCompleter extends ImageStreamCompleter {
     InformationCollector? informationCollector,
   }) {
     image.then<void>(
-      setImage,
+      (ImageInfo info) {
+        if (_disposed) {
+          info.dispose();
+        } else {
+          setImage(info);
+        }
+      },
       onError: (Object error, StackTrace stack) {
         reportError(
           context: ErrorDescription('resolving a single-frame image stream'),
@@ -1044,12 +1068,15 @@ class MultiFrameImageStreamCompleter extends ImageStreamCompleter {
   int _framesEmitted = 0;
   Timer? _timer;
 
-  // Used to guard against registering multiple _handleAppFrame callbacks for the same frame.
-  bool _frameCallbackScheduled = false;
+  int? _frameCallbackId;
+  bool _isDecoding = false;
 
   void _handleCodecReady(ui.Codec codec) {
+    if (_disposed) {
+      codec.dispose();
+      return;
+    }
     _codec = codec;
-    assert(_codec != null);
 
     if (hasListeners) {
       _decodeNextFrameAndSchedule();
@@ -1057,7 +1084,7 @@ class MultiFrameImageStreamCompleter extends ImageStreamCompleter {
   }
 
   void _handleAppFrame(Duration timestamp) {
-    _frameCallbackScheduled = false;
+    _frameCallbackId = null;
     if (!hasListeners) {
       return;
     }
@@ -1065,24 +1092,24 @@ class MultiFrameImageStreamCompleter extends ImageStreamCompleter {
     // example when TickerMode toggles during a route transition). That
     // restarts decoding in addListener, which discards _nextFrame. The
     // in-flight decode schedules a new callback when it completes.
-    if (_nextFrame == null) {
+    final ui.FrameInfo? frame = _nextFrame;
+    if (frame == null) {
       return;
     }
     if (_isFirstFrame() || _hasFrameDurationPassed(timestamp)) {
-      _emitFrame(
-        ImageInfo(image: _nextFrame!.image.clone(), scale: _scale, debugLabel: debugLabel),
-      );
-      _shownTimestamp = timestamp;
-      _frameDuration = _nextFrame!.duration;
-      _nextFrame!.image.dispose();
       _nextFrame = null;
+      _emitFrame(ImageInfo(image: frame.image, scale: _scale, debugLabel: debugLabel));
+      _shownTimestamp = timestamp;
+      _frameDuration = frame.duration;
       if (_codec == null) {
         // codec was disposed during _emitFrame
         return;
       }
       final int completedCycles = _framesEmitted ~/ _codec!.frameCount;
       if (_codec!.repetitionCount == -1 || completedCycles <= _codec!.repetitionCount) {
-        _decodeNextFrameAndSchedule();
+        if (hasListeners) {
+          _decodeNextFrameAndSchedule();
+        }
         return;
       }
 
@@ -1105,12 +1132,15 @@ class MultiFrameImageStreamCompleter extends ImageStreamCompleter {
   }
 
   Future<void> _decodeNextFrameAndSchedule() async {
-    // This will be null if we gave it away. If not, it's still ours and it
-    // must be disposed of.
+    if (_isDecoding) {
+      return;
+    }
     _nextFrame?.image.dispose();
     _nextFrame = null;
+    _isDecoding = true;
+    final ui.FrameInfo frame;
     try {
-      _nextFrame = await _codec!.getNextFrame();
+      frame = await _codec!.getNextFrame();
     } catch (exception, stack) {
       reportError(
         context: ErrorDescription('resolving an image frame'),
@@ -1120,40 +1150,28 @@ class MultiFrameImageStreamCompleter extends ImageStreamCompleter {
         silent: true,
       );
       return;
+    } finally {
+      _isDecoding = false;
     }
-    if (_codec == null) {
-      // codec was disposed during getNextFrame
+    if (_codec == null || !hasListeners) {
+      frame.image.dispose();
       return;
     }
 
     if (_codec!.frameCount == 1) {
-      // ImageStreamCompleter listeners removed while waiting for next frame to
-      // be decoded.
-      // There's no reason to emit the frame without active listeners.
-      if (!hasListeners) {
-        return;
-      }
       // This is not an animated image, just return it and don't schedule more
       // frames.
-      _emitFrame(
-        ImageInfo(image: _nextFrame!.image.clone(), scale: _scale, debugLabel: debugLabel),
-      );
-      _nextFrame!.image.dispose();
-      _nextFrame = null;
-
+      _emitFrame(ImageInfo(image: frame.image, scale: _scale, debugLabel: debugLabel));
       _codec?.dispose();
       _codec = null;
       return;
     }
+    _nextFrame = frame;
     _scheduleAppFrame();
   }
 
   void _scheduleAppFrame() {
-    if (_frameCallbackScheduled) {
-      return;
-    }
-    _frameCallbackScheduled = true;
-    SchedulerBinding.instance.scheduleFrameCallback(_handleAppFrame);
+    _frameCallbackId ??= SchedulerBinding.instance.scheduleFrameCallback(_handleAppFrame);
   }
 
   void _emitFrame(ImageInfo imageInfo) {
@@ -1173,21 +1191,30 @@ class MultiFrameImageStreamCompleter extends ImageStreamCompleter {
   void removeListener(ImageStreamListener listener) {
     super.removeListener(listener);
     if (!hasListeners) {
-      _timer?.cancel();
-      _timer = null;
+      _discardPendingFrame();
     }
   }
 
-  @override
-  void _maybeDispose() {
-    super._maybeDispose();
-    if (_disposed) {
-      _chunkSubscription?.onData(null);
-      _chunkSubscription?.cancel();
-      _chunkSubscription = null;
-
-      _codec?.dispose();
-      _codec = null;
+  void _discardPendingFrame() {
+    _timer?.cancel();
+    _timer = null;
+    final int? callbackId = _frameCallbackId;
+    if (callbackId != null) {
+      SchedulerBinding.instance.cancelFrameCallbackWithId(callbackId);
+      _frameCallbackId = null;
     }
+    _nextFrame?.image.dispose();
+    _nextFrame = null;
+  }
+
+  @override
+  void onDisposed() {
+    super.onDisposed();
+    _discardPendingFrame();
+    _chunkSubscription?.onData(null);
+    unawaited(_chunkSubscription?.cancel());
+    _chunkSubscription = null;
+    _codec?.dispose();
+    _codec = null;
   }
 }

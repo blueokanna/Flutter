@@ -16,6 +16,24 @@ void main() {}
 external void _finish();
 
 @pragma('vm:entry-point')
+void listenForLargePlatformMessage() {
+  channelBuffers.setListener('test/large_message', (
+    ByteData? message,
+    PlatformMessageResponseCallback reply,
+  ) {
+    scheduleMicrotask(() {
+      final ByteData data = message!;
+      data.setUint8(0, data.getUint8(0) + 1);
+      _validateLargePlatformMessage(data);
+      reply(null);
+    });
+  });
+}
+
+@pragma('vm:external-name', 'ValidateLargePlatformMessage')
+external void _validateLargePlatformMessage(ByteData data);
+
+@pragma('vm:entry-point')
 void customOnErrorTrue() {
   PlatformDispatcher.instance.onError = (Object error, StackTrace? stack) {
     _finish();
